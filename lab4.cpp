@@ -28,23 +28,31 @@ do sobel
 release semaphore
 */
 
-
-
-
-
-static cv::Mat to442_grayscale(arguments * args)
+static void * process_chunk(void * arguments) 
 {
-	int rows = args->num_rows;
-	int cols = args->num_cols;
-	int start_row = args->start_row;
+	int rows = arguments->num_rows;
+	int cols = arguments->num_cols;
+	int start_row = arguments->start_row;
+	cv::Mat* frame = arguments->frame;
+	cv::Mat gray(rows, cols, CV_8UC1);
 
-	
+	gray = to442_grayscale(frame, rows, cols, start_row);
 
+
+
+
+}
+
+
+
+
+static cv::Mat to442_grayscale(cv::Mat * frame, int rows, int cols, int start_row)
+{
     cv::Mat gray(rows, cols, CV_8UC1);
 	
     for (int y = start_row; y < (start_row + rows); y++) {
         cv::Vec3b * src = args->frame->ptr<cv::Vec3b>(y);
-        uchar* dst = gray.ptr<uchar>(y);
+        uchar* dst = gray.ptr<uchar>(y - start_row);
 
         for (int x = 0; x < cols; ++x) {
             uchar b = src[x][0];
@@ -131,9 +139,8 @@ int main(int argc, char** argv)
             std::cout << "video over or read error\n";
             break;
         }
-		
 		quad1.frame = &frame;
-		quad1.start_row = frame.rows/4;
+		quad1.start_row = (3 * frame.rows)/4;
 		quad1.num_rows = frame.rows/4;
 		quad1.num_cols = frame.cols;
 		// quad2.ptr = frame.ptr<cv::Vec3b>(frame.rows/4);
