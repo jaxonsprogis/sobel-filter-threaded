@@ -5,12 +5,30 @@
 
 using namespace cv;
 using namespace std;
+static cv::Mat to442_grayscale(cv::Mat * frame, int rows, int cols, int start_row);
+static cv::Mat to442_sobel(cv::Mat frame);
+cv::Mat global_sobel;
+
+int g_x[3][3] = {
+    {-1, 0, 1},
+    {-2, 0, 2},
+    {-1, 0, 1}
+};
+
+int g_y[3][3] = {
+    {1, 2, 1},
+    {0, 0, 0},
+    {-1, -2, -1}
+};
+
 
 typedef struct arguments {
 	cv::Mat* frame;
 	int start_row;
-	// uchar dest;
-	int num_rows;
+	int out_start_row;
+	int out_rows;
+	int in_start_row;
+	int in_rows;
 	int num_cols;
 	
 
@@ -28,18 +46,30 @@ do sobel
 release semaphore
 */
 
-static void * process_chunk(void * arguments) 
+static void * process_chunk(void * args) 
 {
-	int rows = arguments->num_rows;
-	int cols = arguments->num_cols;
-	int start_row = arguments->start_row;
-	cv::Mat* frame = arguments->frame;
-	cv::Mat gray(rows, cols, CV_8UC1);
 
-	gray = to442_grayscale(frame, rows, cols, start_row);
+	int out_start = ((arguments *)args)->out_start_row;
+	int out_rows = ((arguments *)args)->out_rows;
+	int in_start = ((arguments *)args)->in_start_row;
+	int in_rows = ((arguments *)args)->in_rows;
+	int cols = ((arguments *)args)->num_cols;
+	cv::Mat* frame = ((arguments *)args)->frame;
 
+	cv::Mat gray = to442_grayscale(frame, in_rows, cols, in_start);
+	cv::Mat sobel = to442_sobel(gray);
 
+	int local_y0 = out_start - in_start;
+    int write_start = out_start;
+    int write_end   = out_start + out_rows;
 
+    for (int y = write_start; y < write_end; y++) {
+        if (y <= 0 || y >= frame->rows - 1) continue; // can't compute true sobel at global borders
+        uchar* srcRow = sobel.ptr<uchar>(local_y0 + (y - out_start));
+        uchar* dstRow = global_sobel.ptr<uchar>(y);
+        memcpy(dstRow, srcRow, cols);
+    }
+	return NULL;
 
 }
 
@@ -49,9 +79,9 @@ static void * process_chunk(void * arguments)
 static cv::Mat to442_grayscale(cv::Mat * frame, int rows, int cols, int start_row)
 {
     cv::Mat gray(rows, cols, CV_8UC1);
-	
+
     for (int y = start_row; y < (start_row + rows); y++) {
-        cv::Vec3b * src = args->frame->ptr<cv::Vec3b>(y);
+        cv::Vec3b * src = frame->ptr<cv::Vec3b>(y);
         uchar* dst = gray.ptr<uchar>(y - start_row);
 
         for (int x = 0; x < cols; ++x) {
@@ -68,20 +98,7 @@ static cv::Mat to442_grayscale(cv::Mat * frame, int rows, int cols, int start_ro
 
 static cv::Mat to442_sobel(cv::Mat frame)
 {
-    int g_x[3][3] = {
-        {-1, 0, 1},
-        {-2, 0, 2},
-        {-1, 0, 1}
-    };
-
-    int g_y[3][3] = {
-        {1, 2, 1},
-        {0, 0, 0},
-        {-1, -2, -1}
-    };
-
-    cv::Mat abs_lx, lx = cv::Mat::zeros(frame.rows, frame.cols, CV_32F);
-    cv::Mat abs_ly, ly = cv::Mat::zeros(frame.rows, frame.cols, CV_32F);
+    cv::Mat sobel = cv::Mat::zeros(frame.rows, frame.cols, CV_32F);
 
     for (int y = 1; y < frame.rows - 1; y++) {
         for (int x = 1; x < frame.cols - 1; x++) {
@@ -91,21 +108,22 @@ static cv::Mat to442_sobel(cv::Mat frame)
             for (int a = -1; a <= 1; a++) {
                 uchar* rowPtr = frame.ptr<uchar>(y + a);
                 for (int b = -1; b <= 1; b++) {
+
                     sum_x += rowPtr[x + b] * g_x[a + 1][b + 1];
                     sum_y += rowPtr[x + b] * g_y[a + 1][b + 1];
                 }   
             }
 
-            lx.at<float>(y, x) = sum_x;
-            ly.at<float>(y, x) = sum_y;
+            int magnitude = abs(sum_x) + abs(sum_y);
+			if (magnitude > 255) {
+				magnitude = 255;
+			}
+			sobel.at<uchar>(y,x) = (uchar)magnitude;
         }
         
-    }
+	}
 
-    cv::convertScaleAbs(lx, abs_lx);
-    cv::convertScaleAbs(ly, abs_ly);
-
-    return abs_lx + abs_ly;
+    return sobel;
 }
 
 int main(int argc, char** argv)
@@ -127,7 +145,9 @@ int main(int argc, char** argv)
     cv::namedWindow(windowName, cv::WINDOW_AUTOSIZE);
 
     cv::Mat frame;
-	arguments quad1;
+	arguments quads[4];
+	pthread_t tids[4];
+	int i;
 	// arguments quad2;
 	// arguments quad3;
 	// arguments quad4;
@@ -139,22 +159,40 @@ int main(int argc, char** argv)
             std::cout << "video over or read error\n";
             break;
         }
-		quad1.frame = &frame;
-		quad1.start_row = (3 * frame.rows)/4;
-		quad1.num_rows = frame.rows/4;
-		quad1.num_cols = frame.cols;
-		// quad2.ptr = frame.ptr<cv::Vec3b>(frame.rows/4);
-		// quad2.num_rows = frame.rows/4;
-		// quad2.num_cols = frame.cols;
-		// quad3.ptr = frame.ptr<cv::Vec3b>(frame.rows/2);
-		// quad4.ptr = frame.ptr<cv::Vec3b>((3 * frame.rows)/4);
+		global_sobel = cv::Mat(frame.rows, frame.cols, CV_8UC1);
 
-        cv::Mat gray;
-        gray = to442_grayscale(&quad1);
-        // cv::Mat sobel_frame = to442_sobel(gray);
+		int amtperquad = frame.rows /4;
+		for (i = 0; i < 4; i++) {
 
-        cv::imshow(windowName, gray);
-        cv::waitKey(1);
+			int out_start = i * amtperquad;
+			int out_end;
+			if (i == 3) {
+				out_end = frame.rows;
+			} else {
+				out_end = (i + 1) * amtperquad;
+			}
+			int out_rows  = out_end - out_start;
+
+			int in_start = max(0, out_start - 1);
+			int in_end   = min(frame.rows, out_end + 1);
+			int in_rows  = in_end - in_start;
+
+			quads[i].frame = &frame;
+			quads[i].out_start_row = out_start;
+			quads[i].out_rows = out_rows;
+			quads[i].in_start_row = in_start;
+			quads[i].in_rows = in_rows;
+			quads[i].num_cols = frame.cols;
+			pthread_create(&tids[i], NULL, process_chunk, &quads[i]);
+		}
+
+		for (int i = 0; i < 4; i++) {
+        	pthread_join(tids[i], NULL);
+    	}	
+		cv::imshow(windowName, global_sobel);
+    	cv::waitKey(1);
+
+       
     }
 
     cap.release();
